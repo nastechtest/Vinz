@@ -1,13 +1,11 @@
 name: Lockscreen screenshot environment matrix
 on:
   push:
-    branches: [validation/lockscreen-env-matrix-20261201]
-  workflow_dispatch:
+    branches: [validation/lockscreen-diagnose-20261201]
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: lockscreen-env-matrix-20261201
+  group: lockscreen-diagnose-20261201
   cancel-in-progress: false
 jobs:
   lockscreen-screenshots:
@@ -35,17 +33,22 @@ jobs:
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
-      - name: Run all lock-screen JVM screenshot and rendering tests
+      - name: Install Pillow for pixel comparisons
+        run: python -m pip install --user --quiet --disable-pip-version-check 'Pillow>=10,<14'
+      - name: Run lock-screen screenshot and rendering tests
         run: ./gradlew :app:testDebugUnitTest --tests "*LockScreen*Test" --no-daemon --stacktrace
-      - name: Upload screenshots and test evidence
+      - name: Compare captured and golden screenshots
+        if: always()
+        run: python scripts/ci/lockscreen_image_diffs.py
+      - name: Upload screenshots and pixel evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lockscreen-${{ matrix.os }}-jdk-${{ matrix.java }}
           path: |
+            app/build/lockscreen/look/**
+            app/build/lockscreen/diagnostics/**
             app/build/reports/tests/testDebugUnitTest/**
             app/build/test-results/testDebugUnitTest/**
-            app/build/outputs/**
-            app/build/tmp/**/screenshots/**
           if-no-files-found: warn
           retention-days: 7
