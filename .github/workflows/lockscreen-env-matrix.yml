@@ -2,6 +2,7 @@ name: Lockscreen screenshot environment matrix
 on:
   push:
     branches: [validation/lockscreen-diagnose-20261201]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
