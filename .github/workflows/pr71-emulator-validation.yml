@@ -1,0 +1,93 @@
+name: PR71 isolated Android emulator validation
+on:
+  push:
+    branches: [validation/pr71-fd1914d-20261124]
+permissions:
+  contents: read
+concurrency:
+  group: pr71-emulator-validation
+  cancel-in-progress: false
+env:
+  JAVA_VERSION: "17"
+jobs:
+  backup-device-tests:
+    name: PR71 candidate backup tests (API 34 emulator)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - name: Check out isolated validation branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact candidate and apply ZIP overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = e67a1a96278686d5037095ea5b79de59c3be43df
+          echo "369f426b6c2cd61f10e7f1247d0115c3a56abed9af7f23220436bac1d4a58548  pr71-candidate-validation.zip" | sha256sum -c -
+          unzip -o -q pr71-candidate-validation.zip
+          echo "candidate base: $(git rev-parse HEAD^)"
+          echo "overlay sha256 verified"
+      - name: Set up JDK 17
+        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android emulator runtime libraries
+        run: ./scripts/ci/install-emulator-runtime.sh
+      - name: Install Android SDK packages
+        run: |
+          ./scripts/ci/install-android-sdk.sh
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+      - name: Create API 34 AVD
+        run: |
+          set -euo pipefail
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
+          sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)
+          avdmanager=$(find "$ANDROID_HOME/cmdline-tools" -type f -name avdmanager | sort -V | tail -1)
+          yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" emulator "system-images;android-34;google_apis;x86_64"
+          echo no | "$avdmanager" create avd --force --name vinz-api34 --package "system-images;android-34;google_apis;x86_64" --abi google_apis/x86_64 --path "$ANDROID_AVD_HOME/vinz-api34.avd"
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+      - name: Run unit backup tests and assemble Android tests
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest --tests "*Backup*Test" --no-daemon --stacktrace
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PsideBySide --no-daemon --no-parallel --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" -Pkotlin.compiler.execution.strategy=in-process --stacktrace
+      - name: Boot emulator and run backup instrumentation
+        run: |
+          set -Eeuo pipefail
+          mkdir -p emulator-logs
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -avd vinz-api34 -port 5554 -memory 2560 -cores 2 -no-window -no-audio -no-boot-anim -gpu lavapipe -feature -Vulkan -no-snapshot -accel on > emulator-logs/emulator.log 2>&1 &
+          emulator_pid=$!
+          trap "adb -s emulator-5554 emu kill >/dev/null 2>&1 || true; kill $emulator_pid >/dev/null 2>&1 || true" EXIT
+          timeout 120s adb -s emulator-5554 wait-for-device
+          for i in $(seq 1 60); do
+            [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && break
+            sleep 5
+          done
+          [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
+          adb -s emulator-5554 shell input keyevent 82
+          ./gradlew :app:connectedDebugAndroidTest -PsideBySide -Pandroid.testInstrumentationRunnerArguments.class=com.vinz.music.BackupTest --no-daemon --no-parallel --max-workers=2 -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" -Pkotlin.compiler.execution.strategy=in-process --stacktrace
+      - name: Upload device test reports and emulator logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr71-backup-emulator-results
+          path: |
+            app/build/reports/androidTests/connected/
+            app/build/outputs/androidTest-results/connected/
+            app/build/reports/tests/testDebugUnitTest/
+            emulator-logs/
+          if-no-files-found: warn
+          retention-days: 7
